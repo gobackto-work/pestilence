@@ -55,3 +55,32 @@ func TestPostgresStoreSelection(t *testing.T) {
 		t.Fatalf("read runs: %+v, %v", runs, err)
 	}
 }
+
+func TestWorkspaceIdentityModeRefusesLegacyRecordsInTownMode(t *testing.T) {
+	if os.Getenv("PESTILENCE_TEST_POSTGRES_URL") == "" {
+		t.Skip("requires the isolated PostgreSQL test database")
+	}
+	st, _, closeStores, err := openPostgresStores(testutil.PostgresSchema(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStores()
+	if err := checkWorkspaceIdentityMode(st, true); err != nil {
+		t.Fatalf("Town preview rejected a clean database: %v", err)
+	}
+	now := time.Now().UTC()
+	w := workspace.Workspace{
+		ID: "existing", Slug: "quiet-vole-abcd", OwnerID: "github#1", Namespace: "ws-quiet-vole-abcd",
+		Hostname: "quiet-vole-abcd.example.com", State: workspace.StateProvisioning,
+		CreatedAt: now, LastActiveAt: now,
+	}
+	if err := st.Create(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorkspaceIdentityMode(st, true); err == nil {
+		t.Fatal("Town mode accepted a database with a legacy workspace")
+	}
+	if err := checkWorkspaceIdentityMode(st, false); err != nil {
+		t.Fatalf("legacy mode rejected its own database: %v", err)
+	}
+}

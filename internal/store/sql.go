@@ -29,11 +29,17 @@ CREATE TABLE IF NOT EXISTS workspaces (
     max_pods       INTEGER NOT NULL
 )`
 
+const addStopIntent = `ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS stop_requested BOOLEAN NOT NULL DEFAULT FALSE`
+
+const addTownTenant = `ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS tenant_id TEXT`
+
+const createTownIndex = `CREATE INDEX IF NOT EXISTS workspaces_town_scope_idx ON workspaces(tenant_id, owner_id) WHERE tenant_id IS NOT NULL`
+
 const createIndex = `CREATE INDEX IF NOT EXISTS workspaces_state_idx ON workspaces(state)`
 
 const columns = `id, slug, owner_id, namespace, hostname, state,
                   created_at, last_active_at, deleted_at, last_error,
-                  cpu, memory, storage, max_pods`
+                  cpu, memory, storage, max_pods, stop_requested, tenant_id`
 
 // SQL is the PostgreSQL workspace store.
 type SQL struct{ db *sql.DB }
@@ -47,12 +53,43 @@ func (s *SQL) Create(ctx context.Context, w workspace.Workspace) error {
 	if err := w.Validate(); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if w.TenantID == "" {
+		return insertWorkspace(ctx, s.db, w)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE workspace_revocations IN SHARE MODE`); err != nil {
+		return fmt.Errorf("lock workspace revocations: %w", err)
+	}
+	var revoked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_revocations AS r
+		CROSS JOIN (SELECT $1::text AS tenant_id, $2::text AS owner_id) AS w WHERE `+revocationMatches+`)`,
+		w.TenantID, w.OwnerID).Scan(&revoked); err != nil {
+		return fmt.Errorf("check workspace revocation fence: %w", err)
+	}
+	if revoked {
+		return ErrScopeRevoked
+	}
+	if err := insertWorkspace(ctx, tx, w); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type workspaceInserter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertWorkspace(ctx context.Context, db workspaceInserter, w workspace.Workspace) error {
+	_, err := db.ExecContext(ctx, `
         INSERT INTO workspaces (`+columns+`)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16, ''))`,
 		w.ID, w.Slug, w.OwnerID, w.Namespace, w.Hostname, string(w.State),
 		formatTime(w.CreatedAt), formatTime(w.LastActiveAt), nullableTime(w.DeletedAt), w.LastError,
-		w.Limits.CPU, w.Limits.Memory, w.Limits.Storage, w.Limits.MaxPods,
+		w.Limits.CPU, w.Limits.Memory, w.Limits.Storage, w.Limits.MaxPods, w.StopRequested, w.TenantID,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -124,7 +161,8 @@ func (s *SQL) UpdateState(ctx context.Context, id string, from, to workspace.Sta
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE workspaces SET state = $1, deleted_at = COALESCE($2, deleted_at)
-         WHERE id = $3 AND state = $4`,
+         WHERE id = $3 AND state = $4
+           AND (NOT stop_requested OR $1 NOT IN ('PROVISIONING', 'RUNNING'))`,
 		string(to), stamp, id, string(from))
 	if err != nil {
 		return fmt.Errorf("update state for %s: %w", id, err)
@@ -142,6 +180,23 @@ func (s *SQL) UpdateState(ctx context.Context, id string, from, to workspace.Sta
 			return gerr
 		}
 		return ErrConflict
+	}
+	return nil
+}
+
+// RequestStop implements Store. A single update orders stop intent against
+// competing start transitions on the same row.
+func (s *SQL) RequestStop(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE workspaces SET stop_requested = TRUE WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("request stop for %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -192,16 +247,17 @@ func scanWorkspace(sc rowScanner) (workspace.Workspace, error) {
 	var (
 		w                        workspace.Workspace
 		state, created, lastSeen string
-		deleted                  sql.NullString
+		deleted, tenantID        sql.NullString
 	)
 	if err := sc.Scan(
 		&w.ID, &w.Slug, &w.OwnerID, &w.Namespace, &w.Hostname, &state,
 		&created, &lastSeen, &deleted, &w.LastError,
-		&w.Limits.CPU, &w.Limits.Memory, &w.Limits.Storage, &w.Limits.MaxPods,
+		&w.Limits.CPU, &w.Limits.Memory, &w.Limits.Storage, &w.Limits.MaxPods, &w.StopRequested, &tenantID,
 	); err != nil {
 		return workspace.Workspace{}, err
 	}
 	w.State = workspace.State(state)
+	w.TenantID = tenantID.String
 
 	var err error
 	if w.CreatedAt, err = parseTime(created); err != nil {

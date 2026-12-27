@@ -50,6 +50,9 @@ type Config struct {
 	// one would mean every tenant shared a single identity.
 	Verifier *auth.Verifier
 
+	// RevocationVerifier enables the isolated Town account API and service route.
+	RevocationVerifier *auth.RevocationVerifier
+
 	// HostnameSuffix is appended to the slug, e.g. "gobackto.work".
 	HostnameSuffix string
 
@@ -120,6 +123,10 @@ func New(s store.Store, cfg Config, log *slog.Logger) *Server {
 	// and readiness has no user to mint an assertion for. Everything below it
 	// requires one.
 	srv.mux.HandleFunc("GET /healthz", srv.handleHealth)
+	if cfg.RevocationVerifier != nil {
+		srv.mux.HandleFunc("POST /api/revocations", srv.requireRevoker(srv.handleRevoke))
+		srv.mux.HandleFunc("GET /api/revocations/{id}", srv.requireRevoker(srv.handleGetRevocation))
+	}
 	srv.mux.HandleFunc("POST /api/workspaces", srv.requireOwner(srv.handleCreate))
 	srv.mux.HandleFunc("GET /api/workspaces", srv.requireOwner(srv.handleList))
 	srv.mux.HandleFunc("GET /api/workspaces/{id}", srv.requireOwner(srv.handleGet))
@@ -157,15 +164,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.Serve
 // authentication
 // ---------------------------------------------------------------------------
 
-// ownerKey is the context key for the verified owner id. A private struct rather
-// than a string, so nothing outside this package can collide with it.
-type ownerKey struct{}
+type principalKey struct{}
 
-// ownerFrom returns the verified owner id, or "" if the request was not
-// authenticated. Handlers behind requireOwner can rely on it being non-empty.
-func ownerFrom(ctx context.Context) string {
-	owner, _ := ctx.Value(ownerKey{}).(string)
-	return owner
+func principalFrom(ctx context.Context) auth.WorkspacePrincipal {
+	principal, _ := ctx.Value(principalKey{}).(auth.WorkspacePrincipal)
+	return principal
+}
+
+func eventPrincipal(tenantID, ownerID string) string {
+	if tenantID == "" {
+		return ownerID
+	}
+	return tenantID + ":" + ownerID
 }
 
 // requireOwner rejects any request that does not carry a valid assertion, and
@@ -178,7 +188,13 @@ func (s *Server) requireOwner(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "missing bearer assertion")
 			return
 		}
-		owner, err := s.cfg.Verifier.Verify(assertion)
+		var principal auth.WorkspacePrincipal
+		var err error
+		if s.cfg.RevocationVerifier != nil {
+			principal, err = s.cfg.Verifier.VerifyTownWorkspace(assertion)
+		} else {
+			principal.OwnerID, err = s.cfg.Verifier.Verify(assertion)
+		}
 		if err != nil {
 			// The reason is logged but never returned: telling a caller which half
 			// of a forged assertion to fix next is free help.
@@ -187,7 +203,7 @@ func (s *Server) requireOwner(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "assertion is not valid")
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), ownerKey{}, owner)))
+		next(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
 	}
 }
 
@@ -244,7 +260,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
-	rec, err := s.newRecord(ownerFrom(r.Context()), limits, now)
+	rec, err := s.newRecord(principalFrom(r.Context()), limits, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -257,12 +273,16 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			break
 		}
+		if errors.Is(err, store.ErrScopeRevoked) {
+			writeError(w, http.StatusConflict, "scope_revoked", "this scope cannot create workspaces")
+			return
+		}
 		if attempt >= 4 || !isDuplicate(err) {
 			s.log.Error("create workspace failed", "slug", rec.Slug, "err", err)
 			writeError(w, http.StatusInternalServerError, "internal", "could not create workspace")
 			return
 		}
-		if rec, err = s.newRecord(ownerFrom(r.Context()), limits, now); err != nil {
+		if rec, err = s.newRecord(principalFrom(r.Context()), limits, now); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal", err.Error())
 			return
 		}
@@ -279,12 +299,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not list workspaces")
 		return
 	}
-	// Everything, to every authenticated member. The org is the boundary, not the
-	// individual -- so a workspace is visible to colleagues, and ownerID travels with
-	// each record so the UI can still tell people which ones are theirs to change.
+	principal := principalFrom(r.Context())
 	out := make([]workspaceDTO, 0, len(all))
 	for _, rec := range all {
-		out = append(out, toDTO(rec))
+		if canReadWorkspace(rec, principal) {
+			out = append(out, toDTO(rec))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})
 }
@@ -300,7 +320,10 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not read workspace")
 		return
 	}
-	// No ownership check: a workspace is visible to every authenticated member.
+	if !canReadWorkspace(rec, principalFrom(r.Context())) {
+		writeError(w, http.StatusNotFound, "not_found", "no such workspace")
+		return
+	}
 	writeJSON(w, http.StatusOK, toDTO(rec))
 }
 
@@ -317,32 +340,17 @@ type authorizeResponse struct {
 	User      string `json:"user"`
 	Slug      string `json:"slug"`
 	Namespace string `json:"namespace"`
+	TenantID  string `json:"tenantId,omitempty"`
 }
 
-// handleAuthorize answers "may this caller reach the workspace serving this hostname?".
-//
-// The decision lives here rather than in town because the records live here: town knows
-// WHO the user is and holds the session, pestilence knows WHAT exists. Splitting it the
-// other way would mean two implementations of one rule, and the one that drifted would be
-// the one nobody tested.
-//
-// ANY AUTHENTICATED MEMBER MAY OPEN ANY WORKSPACE. The org is the boundary, not the
-// individual. `requireOwner` still runs, so an unauthenticated request is refused before
-// this is reached -- what is dropped here is the OWNERSHIP comparison, not authentication.
-//
-// Stated plainly, because "read visibility" undersells it: there is no read-only view of
-// a workspace. Opening one reaches its agent, its files, and the model credential on its
-// volume, so a colleague who opens someone else's workspace spends that owner's model
-// credits against that owner's key. Anyone who may open it may use it.
-//
-// What does NOT change: deletion and retry stay owner-only. Opening a colleague's
-// workspace is collaboration; destroying it is not.
-//
-// POST with a JSON body rather than GET with a query string, so a hostname cannot end up
-// in an access log's URL line.
-//
-// A workspace that is not RUNNING gets 404, not 403. The endpoint genuinely does not exist
-// yet, and 403 would imply the caller could be granted something that is not there.
+// canReadWorkspace isolates Town records by both account IDs. Legacy assertions
+// retain org-wide visibility only for legacy records.
+func canReadWorkspace(rec workspace.Workspace, principal auth.WorkspacePrincipal) bool {
+	return rec.TenantID == principal.TenantID && (rec.TenantID == "" || rec.OwnerID == principal.OwnerID)
+}
+
+// handleAuthorize checks the hostname against current workspace intent and identity.
+// Town must separately enforce current account access and close existing sessions.
 func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	var req authorizeRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -365,20 +373,19 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not read workspace")
 		return
 	}
-	if rec.State != workspace.StateRunning {
+	principal := principalFrom(r.Context())
+	if rec.State != workspace.StateRunning || rec.StopRequested || !canReadWorkspace(rec, principal) {
 		writeError(w, http.StatusNotFound, "not_found", "no workspace serves that hostname")
 		return
 	}
 
-	// Identity is recorded rather than compared. requireOwner already refused anyone
-	// unauthenticated; this is the trail for who opened whose workspace, which is the
-	// question worth being able to answer afterwards.
-	s.log.Info("workspace opened", "slug", rec.Slug, "owner", rec.OwnerID, "by", ownerFrom(r.Context()))
+	s.log.Info("workspace opened", "slug", rec.Slug, "owner", rec.OwnerID, "by", principal.OwnerID)
 
 	writeJSON(w, http.StatusOK, authorizeResponse{
 		User:      rec.OwnerID,
 		Slug:      rec.Slug,
 		Namespace: rec.Namespace,
+		TenantID:  rec.TenantID,
 	})
 }
 
@@ -420,12 +427,13 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-// owns reports whether the caller may CHANGE a record, and writes the refusal if not.
-//
-// Used only by the mutating routes. Reading is org-wide; destroying and retrying are the
-// owner's alone, which is the one distinction this model keeps.
-func (s *Server) owns(w http.ResponseWriter, rec workspace.Workspace, owner string) bool {
-	if rec.OwnerID != owner {
+// owns checks the immutable owner and tenant before any lifecycle change.
+func (s *Server) owns(w http.ResponseWriter, rec workspace.Workspace, principal auth.WorkspacePrincipal) bool {
+	if rec.TenantID != principal.TenantID {
+		writeError(w, http.StatusNotFound, "not_found", "no such workspace")
+		return false
+	}
+	if rec.OwnerID != principal.OwnerID {
 		// 403 rather than 404. The ids are unguessable ULIDs, so this discloses
 		// nothing useful, and reporting "not found" would make a real ownership
 		// problem look like a UI bug for as long as it took to find.
@@ -450,7 +458,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not read workspace")
 		return
 	}
-	if !s.owns(w, rec, ownerFrom(r.Context())) {
+	if !s.owns(w, rec, principalFrom(r.Context())) {
 		return
 	}
 
@@ -495,7 +503,11 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not read workspace")
 		return
 	}
-	if !s.owns(w, rec, ownerFrom(r.Context())) {
+	if !s.owns(w, rec, principalFrom(r.Context())) {
+		return
+	}
+	if rec.StopRequested {
+		writeError(w, http.StatusConflict, "conflict", "this workspace cannot be retried")
 		return
 	}
 	if rec.State != workspace.StateFailed {
@@ -524,7 +536,7 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 // records and DTOs
 // ---------------------------------------------------------------------------
 
-func (s *Server) newRecord(owner string, limits tenant.Limits, now time.Time) (workspace.Workspace, error) {
+func (s *Server) newRecord(principal auth.WorkspacePrincipal, limits tenant.Limits, now time.Time) (workspace.Workspace, error) {
 	id, err := ulid.New(ulid.Timestamp(now), rand.Reader)
 	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("generate id: %w", err)
@@ -536,7 +548,8 @@ func (s *Server) newRecord(owner string, limits tenant.Limits, now time.Time) (w
 	rec := workspace.Workspace{
 		ID:           id.String(),
 		Slug:         slug,
-		OwnerID:      owner,
+		OwnerID:      principal.OwnerID,
+		TenantID:     principal.TenantID,
 		Namespace:    tenant.Namespace(slug),
 		Hostname:     slug + "." + strings.TrimPrefix(s.cfg.HostnameSuffix, "."),
 		State:        workspace.StateProvisioning,
@@ -563,33 +576,37 @@ type limitsDTO struct {
 }
 
 type workspaceDTO struct {
-	ID           string     `json:"id"`
-	Slug         string     `json:"slug"`
-	OwnerID      string     `json:"ownerId"`
-	Namespace    string     `json:"namespace"`
-	Hostname     string     `json:"hostname"`
-	URL          string     `json:"url"`
-	State        string     `json:"state"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	LastActiveAt time.Time  `json:"lastActiveAt"`
-	DeletedAt    *time.Time `json:"deletedAt"`
-	LastError    string     `json:"lastError"`
-	Limits       limitsDTO  `json:"limits"`
+	ID            string     `json:"id"`
+	Slug          string     `json:"slug"`
+	OwnerID       string     `json:"ownerId"`
+	TenantID      string     `json:"tenantId,omitempty"`
+	StopRequested bool       `json:"stopRequested"`
+	Namespace     string     `json:"namespace"`
+	Hostname      string     `json:"hostname"`
+	URL           string     `json:"url"`
+	State         string     `json:"state"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	LastActiveAt  time.Time  `json:"lastActiveAt"`
+	DeletedAt     *time.Time `json:"deletedAt"`
+	LastError     string     `json:"lastError"`
+	Limits        limitsDTO  `json:"limits"`
 }
 
 func toDTO(w workspace.Workspace) workspaceDTO {
 	return workspaceDTO{
-		ID:           w.ID,
-		Slug:         w.Slug,
-		OwnerID:      w.OwnerID,
-		Namespace:    w.Namespace,
-		Hostname:     w.Hostname,
-		URL:          "https://" + w.Hostname,
-		State:        string(w.State),
-		CreatedAt:    w.CreatedAt,
-		LastActiveAt: w.LastActiveAt,
-		DeletedAt:    w.DeletedAt,
-		LastError:    w.LastError,
+		ID:            w.ID,
+		Slug:          w.Slug,
+		OwnerID:       w.OwnerID,
+		TenantID:      w.TenantID,
+		StopRequested: w.StopRequested,
+		Namespace:     w.Namespace,
+		Hostname:      w.Hostname,
+		URL:           "https://" + w.Hostname,
+		State:         string(w.State),
+		CreatedAt:     w.CreatedAt,
+		LastActiveAt:  w.LastActiveAt,
+		DeletedAt:     w.DeletedAt,
+		LastError:     w.LastError,
 		Limits: limitsDTO{
 			CPU:       w.Limits.CPU,
 			Memory:    w.Limits.Memory,
@@ -617,6 +634,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 			return nil // an empty body is fine: everything is optional
 		}
 		return fmt.Errorf("could not read request: %w", err)
+	}
+	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return errors.New("request must contain one JSON object")
 	}
 	return nil
 }

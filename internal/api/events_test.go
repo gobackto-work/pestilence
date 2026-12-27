@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gobackto-work/pestilence/internal/auth"
 	"github.com/gobackto-work/pestilence/internal/eventlog"
 	"github.com/gobackto-work/pestilence/internal/store"
 	"github.com/gobackto-work/pestilence/internal/tenant"
@@ -67,7 +68,7 @@ func newIngestFixture(t *testing.T) ingestFixture {
 		}
 		// newRecord is the constructor the create handler uses, so the fixture has a
 		// workspace that passes validation and has a real slug and namespace.
-		rec, err := (&Server{}).newRecord("github#583231", limits, time.Now().UTC())
+		rec, err := (&Server{}).newRecord(auth.WorkspacePrincipal{OwnerID: testOwner}, limits, time.Now().UTC())
 		if err != nil {
 			t.Fatalf("newRecord: %v", err)
 		}

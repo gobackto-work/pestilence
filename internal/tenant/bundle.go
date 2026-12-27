@@ -31,10 +31,11 @@ const StorageClass = "openebs-hostpath"
 
 // Labels applied to every object this package emits.
 const (
-	LabelWorkspace = "agents.gobackto.work/workspace"
-	LabelComponent = "agents.gobackto.work/component"
-	LabelManagedBy = "app.kubernetes.io/managed-by"
-	ManagedByValue = "pestilence"
+	LabelWorkspace  = "agents.gobackto.work/workspace"
+	LabelComponent  = "agents.gobackto.work/component"
+	LabelManagedBy  = "app.kubernetes.io/managed-by"
+	ManagedByValue  = "pestilence"
+	ManagedByScarab = "scarab"
 
 	// AnnotationReconcile records an object's reconciliation class on the object
 	// itself, so the class is observable on the cluster and not only in Go.

@@ -25,6 +25,8 @@ import (
 // interface so the loop can be tested without a cluster.
 type Provisioner interface {
 	Ensure(ctx context.Context, spec tenant.Spec) error
+	StopCompute(ctx context.Context, spec tenant.Spec) error
+	SweepWorkerOrphans(ctx context.Context, spec tenant.Spec) error
 	Delete(ctx context.Context, spec tenant.Spec) error
 
 	// WaitForDeletion blocks until the workspace's objects are actually gone.
@@ -189,6 +191,14 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 
 	var errs []error
 	for _, w := range all {
+		if w.StopRequested && w.State != workspace.StateDeleted {
+			if err := c.prov.StopCompute(ctx, tenant.Spec{Slug: w.Slug}); err != nil {
+				errs = append(errs, fmt.Errorf("stop compute for %s: %w", w.ID, err))
+			}
+			if w.State != workspace.StateDeleting {
+				continue
+			}
+		}
 		switch w.State {
 		case workspace.StateProvisioning:
 			if err := c.provision(ctx, w); err != nil {
@@ -235,7 +245,14 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 
 	var errs []error
 	for _, w := range all {
-		if w.State != workspace.StateRunning {
+		if w.StopRequested || w.State != workspace.StateRunning {
+			continue
+		}
+		allowed, err := c.startAllowed(ctx, w)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !allowed {
 			continue
 		}
 		spec, err := c.specFor(w)
@@ -247,6 +264,7 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 			errs = append(errs, c.recordDrift(ctx, w, err))
 			continue
 		}
+		errs = append(errs, c.sweepWorkerOrphans(ctx, w, spec))
 		// Clear a previously recorded drift error, but only when there is one: a
 		// write on every sweep for every workspace would be pointless traffic.
 		if w.LastError != "" {
@@ -258,6 +276,15 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (c *Controller) sweepWorkerOrphans(ctx context.Context, w workspace.Workspace, spec tenant.Spec) error {
+	if w.TenantID != "" {
+		if err := c.prov.SweepWorkerOrphans(ctx, spec); err != nil {
+			return fmt.Errorf("sweep worker Pods for %s: %w", w.ID, err)
+		}
+	}
+	return nil
+}
+
 // recordDrift surfaces a failed re-apply without changing state.
 func (c *Controller) recordDrift(ctx context.Context, w workspace.Workspace, cause error) error {
 	c.log.Error("drift correction failed", "id", w.ID, "slug", w.Slug, "err", cause)
@@ -267,7 +294,24 @@ func (c *Controller) recordDrift(ctx context.Context, w workspace.Workspace, cau
 	return nil
 }
 
+// startAllowed discards stale list entries. If a stop arrives after this read,
+// Ensure is in flight and a later intent pass stops any compute it created.
+func (c *Controller) startAllowed(ctx context.Context, candidate workspace.Workspace) (bool, error) {
+	current, err := c.store.Get(ctx, candidate.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check start intent for %s: %w", candidate.ID, err)
+	}
+	return !current.StopRequested && current.State == candidate.State, nil
+}
+
 func (c *Controller) provision(ctx context.Context, w workspace.Workspace) error {
+	allowed, err := c.startAllowed(ctx, w)
+	if !allowed {
+		return err
+	}
 	spec, err := c.specFor(w)
 	if err != nil {
 		return c.markFailed(ctx, w, fmt.Errorf("build spec: %w", err))

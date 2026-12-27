@@ -7,6 +7,7 @@ package workspace
 
 import (
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/gobackto-work/pestilence/internal/tenant"
@@ -90,6 +91,8 @@ type Workspace struct {
 	ID      string
 	Slug    string
 	OwnerID string
+	// TenantID is the Town account boundary. An empty value denotes a legacy workspace.
+	TenantID string
 	// Namespace is derived from the slug and stored anyway, because it appears
 	// in audit records and must not change if the derivation ever does.
 	Namespace    string
@@ -98,6 +101,8 @@ type Workspace struct {
 	CreatedAt    time.Time
 	LastActiveAt time.Time
 	DeletedAt    *time.Time
+	// StopRequested blocks starts without changing the lifecycle or purging data.
+	StopRequested bool
 	// LastError is why the workspace is not healthy, for the UI to show. Empty
 	// when there is nothing to report, and cleared on success.
 	LastError string
@@ -113,6 +118,9 @@ func (w Workspace) Validate() error {
 	}
 	if w.OwnerID == "" {
 		return fmt.Errorf("workspace %s: ownerId is empty", w.ID)
+	}
+	if !validTownAttribution(w.TenantID, w.OwnerID) {
+		return fmt.Errorf("workspace %s: Town tenant and owner IDs must be canonical UUIDs", w.ID)
 	}
 	if err := tenant.ValidateSlug(w.Slug); err != nil {
 		return fmt.Errorf("workspace %s: %w", w.ID, err)
@@ -139,6 +147,17 @@ func (w Workspace) Validate() error {
 		return fmt.Errorf("workspace %s: deletedAt set while state is %s", w.ID, w.State)
 	}
 	return nil
+}
+
+func validTownAttribution(tenantID, ownerID string) bool {
+	return tenantID == "" || (ValidTownID(tenantID) && ValidTownID(ownerID))
+}
+
+var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// ValidTownID accepts the canonical non-zero UUID text form used by Town's account store.
+func ValidTownID(id string) bool {
+	return canonicalUUID.MatchString(id) && id != "00000000-0000-0000-0000-000000000000"
 }
 
 // Transition applies a state change, returning an error if it is not permitted.

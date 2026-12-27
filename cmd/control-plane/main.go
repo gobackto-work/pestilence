@@ -33,19 +33,21 @@ import (
 
 func main() {
 	var (
-		addr        = flag.String("addr", ":8080", "HTTP listen address")
-		kubeconfig  = flag.String("kubeconfig", "", "kubeconfig path; empty uses in-cluster config")
-		brokerImage = flag.String("broker-image", os.Getenv("PESTILENCE_BROKER_IMAGE"), "broker image ref")
-		agentImage  = flag.String("agent-image", os.Getenv("PESTILENCE_AGENT_IMAGE"), "agent image ref")
-		hostSuffix  = flag.String("hostname-suffix", "gobackto.work", "suffix appended to a workspace slug")
-		pubKeyFile  = flag.String("assertion-pubkey", "/var/run/pestilence/assertion-key.pub", "PKIX PEM Ed25519 public key town signs assertions with")
-		assertIss   = flag.String("assertion-issuer", auth.Issuer, "expected assertion issuer")
-		assertAud   = flag.String("assertion-audience", auth.Audience, "expected assertion audience")
-		interval    = flag.Duration("interval", 10*time.Second, "reconcile interval")
-		delTimeout  = flag.Duration("deletion-timeout", 5*time.Minute, "how long one pass waits for a deletion to finish before retrying")
-		driftEvery  = flag.Duration("drift-interval", 5*time.Minute, "how often steady workspaces are re-applied")
-		tokenTTL    = flag.Duration("token-ttl", tenant.DefaultTokenTTL, "capability token lifetime; a token is re-minted once less than half of this remains")
-		brokerTLS   = flag.Bool("broker-tls", false, "switch NEW workspaces to TLS for the broker hop; needs scarab to serve TLS, and needs workspaces recreated")
+		addr          = flag.String("addr", ":8080", "HTTP listen address")
+		kubeconfig    = flag.String("kubeconfig", "", "kubeconfig path; empty uses in-cluster config")
+		brokerImage   = flag.String("broker-image", os.Getenv("PESTILENCE_BROKER_IMAGE"), "broker image ref")
+		agentImage    = flag.String("agent-image", os.Getenv("PESTILENCE_AGENT_IMAGE"), "agent image ref")
+		hostSuffix    = flag.String("hostname-suffix", "gobackto.work", "suffix appended to a workspace slug")
+		pubKeyFile    = flag.String("assertion-pubkey", "/var/run/pestilence/assertion-key.pub", "PKIX PEM Ed25519 public key town signs assertions with")
+		assertIss     = flag.String("assertion-issuer", auth.Issuer, "expected assertion issuer")
+		assertAud     = flag.String("assertion-audience", auth.Audience, "expected assertion audience")
+		interval      = flag.Duration("interval", 10*time.Second, "reconcile interval")
+		delTimeout    = flag.Duration("deletion-timeout", 5*time.Minute, "how long one pass waits for a deletion to finish before retrying")
+		driftEvery    = flag.Duration("drift-interval", 5*time.Minute, "how often steady workspaces are re-applied")
+		tokenTTL      = flag.Duration("token-ttl", tenant.DefaultTokenTTL, "capability token lifetime; a token is re-minted once less than half of this remains")
+		townAccounts  = flag.Bool("town-accounts", false, "enable the isolated Town account API")
+		revocationKey = flag.String("town-revocation-pubkey", "", "PKIX PEM Ed25519 public key for Town service revocations")
+		brokerTLS     = flag.Bool("broker-tls", false, "switch NEW workspaces to TLS for the broker hop; needs scarab to serve TLS, and needs workspaces recreated")
 	)
 	flag.Parse()
 
@@ -65,6 +67,8 @@ func main() {
 		tokenTTL:        *tokenTTL,
 		brokerTLS:       *brokerTLS,
 		deletionTimeout: *delTimeout,
+		townAccounts:    *townAccounts,
+		revocationKey:   *revocationKey,
 	}, log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
@@ -86,6 +90,8 @@ type opts struct {
 	tokenTTL        time.Duration
 	brokerTLS       bool
 	deletionTimeout time.Duration
+	townAccounts    bool
+	revocationKey   string
 }
 
 // startBackground stops the process on a signal, and starts the record's pruning.
@@ -137,11 +143,12 @@ func pruneEvents(ctx context.Context, log *eventlog.Log, logger *slog.Logger) {
 // A function rather than a literal inside run, because the config has grown to the point
 // where it is most of what run does.
 func newAPI(o opts, st store.Store, events *eventlog.Log, prov *provisioner.Reconciler,
-	verifier *auth.Verifier, log *slog.Logger) *api.Server {
+	verifier *auth.Verifier, revoker *auth.RevocationVerifier, log *slog.Logger) *api.Server {
 	return api.New(st, api.Config{
-		Verifier:       verifier,
-		HostnameSuffix: o.hostSuffix,
-		Events:         events,
+		Verifier:           verifier,
+		RevocationVerifier: revoker,
+		HostnameSuffix:     o.hostSuffix,
+		Events:             events,
 		// The provisioner already reads and writes the token-key Secrets, and it is the
 		// only thing that knows their names and their namespace.
 		TokenKeys: prov,
@@ -150,6 +157,9 @@ func newAPI(o opts, st store.Store, events *eventlog.Log, prov *provisioner.Reco
 
 // checkStartup refuses a configuration that would fail later and confusingly.
 func checkStartup(o opts, log *slog.Logger) error {
+	if o.townAccounts != (o.revocationKey != "") {
+		return errors.New("-town-accounts and -town-revocation-pubkey must be configured together")
+	}
 	// A TTL below the minimum lets the mounted token expire before the kubelet replaces
 	// it, and the symptom appears later as a broker rejecting an agent for no visible
 	// reason.
@@ -169,6 +179,10 @@ func checkStartup(o opts, log *slog.Logger) error {
 }
 
 func run(o opts, log *slog.Logger) error {
+	if err := checkStartup(o, log); err != nil {
+		return err
+	}
+
 	cfg, err := kubeConfig(o.kubeconfig)
 	if err != nil {
 		return fmt.Errorf("kubernetes config: %w", err)
@@ -184,7 +198,7 @@ func run(o opts, log *slog.Logger) error {
 	}
 	defer closeStores()
 
-	if err := checkStartup(o, log); err != nil {
+	if err := checkWorkspaceIdentityMode(st, o.townAccounts); err != nil {
 		return err
 	}
 
@@ -193,6 +207,18 @@ func run(o opts, log *slog.Logger) error {
 	verifier, pubPEM, err := newVerifier(o, log)
 	if err != nil {
 		return err
+	}
+
+	var revoker *auth.RevocationVerifier
+	if o.townAccounts {
+		pub, _, err := auth.LoadPublicKeyPEM(o.revocationKey)
+		if err != nil {
+			return fmt.Errorf("revocation public key: %w", err)
+		}
+		revoker, err = auth.NewRevocationVerifier(pub, verifier)
+		if err != nil {
+			return fmt.Errorf("revocation verifier: %w", err)
+		}
 	}
 
 	prov := provisioner.New(dyn, provisioner.DefaultFieldManager)
@@ -207,8 +233,11 @@ func run(o opts, log *slog.Logger) error {
 		Events:                events,
 	}, o.interval, log)
 
-	srv := newAPI(o, st, events, prov, verifier, log)
+	srv := newAPI(o, st, events, prov, verifier, revoker, log)
+	return serve(o, ctrl, srv, events, log)
+}
 
+func serve(o opts, ctrl *controller.Controller, srv *api.Server, events *eventlog.Log, log *slog.Logger) error {
 	ctx, stop := startBackground(log, events)
 	defer stop()
 
@@ -227,6 +256,22 @@ func run(o opts, log *slog.Logger) error {
 		return nil
 	}
 	return first
+}
+
+// Reject a database that holds workspaces from the other identity mode.
+func checkWorkspaceIdentityMode(st store.Store, townAccounts bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	all, err := st.List(ctx)
+	if err != nil {
+		return fmt.Errorf("check workspace identity mode: %w", err)
+	}
+	for _, w := range all {
+		if townAccounts != (w.TenantID != "") {
+			return errors.New("workspace identity mode does not match the database; use a separate database")
+		}
+	}
+	return nil
 }
 
 // serveHTTP runs the API until ctx is cancelled, then shuts it down gracefully.
