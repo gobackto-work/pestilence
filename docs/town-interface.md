@@ -8,6 +8,8 @@ else, because a value invented on one side is how the two sides drift apart.
 on every `/api` route, and the workspace edge carries the ForwardAuth chain plus the
 bridge's own signed-assertion gate.
 
+See [workspace revocation and cleanup](workspace-revocation.md) for the proposed stop contract.
+
 ---
 
 ## The decision, and why it is shaped this way
