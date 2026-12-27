@@ -25,6 +25,7 @@ import (
 // interface so the loop can be tested without a cluster.
 type Provisioner interface {
 	Ensure(ctx context.Context, spec tenant.Spec) error
+	StopCompute(ctx context.Context, spec tenant.Spec) error
 	Delete(ctx context.Context, spec tenant.Spec) error
 
 	// WaitForDeletion blocks until the workspace's objects are actually gone.
@@ -189,6 +190,12 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 
 	var errs []error
 	for _, w := range all {
+		if w.StopRequested && w.State != workspace.StateDeleting && w.State != workspace.StateDeleted {
+			if err := c.prov.StopCompute(ctx, tenant.Spec{Slug: w.Slug}); err != nil {
+				errs = append(errs, fmt.Errorf("stop compute for %s: %w", w.ID, err))
+			}
+			continue
+		}
 		switch w.State {
 		case workspace.StateProvisioning:
 			if err := c.provision(ctx, w); err != nil {
@@ -235,7 +242,14 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 
 	var errs []error
 	for _, w := range all {
-		if w.State != workspace.StateRunning {
+		if w.StopRequested || w.State != workspace.StateRunning {
+			continue
+		}
+		allowed, err := c.startAllowed(ctx, w)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !allowed {
 			continue
 		}
 		spec, err := c.specFor(w)
@@ -267,7 +281,24 @@ func (c *Controller) recordDrift(ctx context.Context, w workspace.Workspace, cau
 	return nil
 }
 
+// startAllowed discards stale list entries. If a stop arrives after this read,
+// Ensure is in flight and a later intent pass stops any compute it created.
+func (c *Controller) startAllowed(ctx context.Context, candidate workspace.Workspace) (bool, error) {
+	current, err := c.store.Get(ctx, candidate.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check start intent for %s: %w", candidate.ID, err)
+	}
+	return !current.StopRequested && current.State == candidate.State, nil
+}
+
 func (c *Controller) provision(ctx context.Context, w workspace.Workspace) error {
+	allowed, err := c.startAllowed(ctx, w)
+	if !allowed {
+		return err
+	}
 	spec, err := c.specFor(w)
 	if err != nil {
 		return c.markFailed(ctx, w, fmt.Errorf("build spec: %w", err))

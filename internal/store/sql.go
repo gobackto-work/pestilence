@@ -29,11 +29,13 @@ CREATE TABLE IF NOT EXISTS workspaces (
     max_pods       INTEGER NOT NULL
 )`
 
+const addStopIntent = `ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS stop_requested BOOLEAN NOT NULL DEFAULT FALSE`
+
 const createIndex = `CREATE INDEX IF NOT EXISTS workspaces_state_idx ON workspaces(state)`
 
 const columns = `id, slug, owner_id, namespace, hostname, state,
                   created_at, last_active_at, deleted_at, last_error,
-                  cpu, memory, storage, max_pods`
+                  cpu, memory, storage, max_pods, stop_requested`
 
 // SQL is the PostgreSQL workspace store.
 type SQL struct{ db *sql.DB }
@@ -49,10 +51,10 @@ func (s *SQL) Create(ctx context.Context, w workspace.Workspace) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
         INSERT INTO workspaces (`+columns+`)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 		w.ID, w.Slug, w.OwnerID, w.Namespace, w.Hostname, string(w.State),
 		formatTime(w.CreatedAt), formatTime(w.LastActiveAt), nullableTime(w.DeletedAt), w.LastError,
-		w.Limits.CPU, w.Limits.Memory, w.Limits.Storage, w.Limits.MaxPods,
+		w.Limits.CPU, w.Limits.Memory, w.Limits.Storage, w.Limits.MaxPods, w.StopRequested,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -124,7 +126,8 @@ func (s *SQL) UpdateState(ctx context.Context, id string, from, to workspace.Sta
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE workspaces SET state = $1, deleted_at = COALESCE($2, deleted_at)
-         WHERE id = $3 AND state = $4`,
+         WHERE id = $3 AND state = $4
+           AND (NOT stop_requested OR $1 NOT IN ('PROVISIONING', 'RUNNING'))`,
 		string(to), stamp, id, string(from))
 	if err != nil {
 		return fmt.Errorf("update state for %s: %w", id, err)
@@ -142,6 +145,23 @@ func (s *SQL) UpdateState(ctx context.Context, id string, from, to workspace.Sta
 			return gerr
 		}
 		return ErrConflict
+	}
+	return nil
+}
+
+// RequestStop implements Store. A single update orders stop intent against
+// competing start transitions on the same row.
+func (s *SQL) RequestStop(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE workspaces SET stop_requested = TRUE WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("request stop for %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -197,7 +217,7 @@ func scanWorkspace(sc rowScanner) (workspace.Workspace, error) {
 	if err := sc.Scan(
 		&w.ID, &w.Slug, &w.OwnerID, &w.Namespace, &w.Hostname, &state,
 		&created, &lastSeen, &deleted, &w.LastError,
-		&w.Limits.CPU, &w.Limits.Memory, &w.Limits.Storage, &w.Limits.MaxPods,
+		&w.Limits.CPU, &w.Limits.Memory, &w.Limits.Storage, &w.Limits.MaxPods, &w.StopRequested,
 	); err != nil {
 		return workspace.Workspace{}, err
 	}

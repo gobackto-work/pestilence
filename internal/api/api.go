@@ -498,6 +498,10 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 	if !s.owns(w, rec, ownerFrom(r.Context())) {
 		return
 	}
+	if rec.StopRequested {
+		writeError(w, http.StatusConflict, "conflict", "this workspace cannot be retried")
+		return
+	}
 	if rec.State != workspace.StateFailed {
 		writeError(w, http.StatusConflict, "conflict",
 			fmt.Sprintf("only a FAILED workspace can be retried; this one is %s", rec.State))

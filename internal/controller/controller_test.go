@@ -19,9 +19,11 @@ import (
 type fakeProvisioner struct {
 	ensureErr error
 	deleteErr error
+	stopErr   error
 	waitErr   error
 	ensured   []tenant.Spec
 	deleted   []tenant.Spec
+	stopped   []tenant.Spec
 	waited    []tenant.Spec
 }
 
@@ -31,6 +33,11 @@ func (f *fakeProvisioner) Ensure(_ context.Context, spec tenant.Spec) error {
 	}
 	f.ensured = append(f.ensured, spec)
 	return nil
+}
+
+func (f *fakeProvisioner) StopCompute(_ context.Context, spec tenant.Spec) error {
+	f.stopped = append(f.stopped, spec)
+	return f.stopErr
 }
 
 func (f *fakeProvisioner) Delete(_ context.Context, spec tenant.Spec) error {

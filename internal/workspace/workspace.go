@@ -98,6 +98,8 @@ type Workspace struct {
 	CreatedAt    time.Time
 	LastActiveAt time.Time
 	DeletedAt    *time.Time
+	// StopRequested blocks starts without changing the lifecycle or purging data.
+	StopRequested bool
 	// LastError is why the workspace is not healthy, for the UI to show. Empty
 	// when there is nothing to report, and cleared on success.
 	LastError string

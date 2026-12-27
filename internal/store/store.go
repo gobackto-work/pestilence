@@ -19,8 +19,7 @@ var (
 	// ErrDuplicate means a workspace identifier or slug already exists.
 	ErrDuplicate = errors.New("workspace already exists")
 
-	// ErrConflict means the workspace was not in the state the caller expected,
-	// so something else moved it first.
+	// ErrConflict means the stored state changed or stop intent blocks the transition.
 	ErrConflict = errors.New("workspace state changed")
 )
 
@@ -34,10 +33,15 @@ type Store interface {
 	List(ctx context.Context) ([]workspace.Workspace, error)
 
 	// UpdateState applies a transition only when the stored state is still `from`.
+	// Stop intent blocks transitions to PROVISIONING or RUNNING.
 	//
 	// This compare-and-set is why two reconcilers cannot both act on the same
 	// transition: the loser gets ErrConflict instead of doing the work twice.
 	UpdateState(ctx context.Context, id string, from, to workspace.State) error
+
+	// RequestStop permanently blocks starts for an existing workspace. It is
+	// idempotent and does not request deletion.
+	RequestStop(ctx context.Context, id string) error
 
 	// Touch records activity, for idle suspension later.
 	Touch(ctx context.Context, id string, at time.Time) error

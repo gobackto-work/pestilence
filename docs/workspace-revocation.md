@@ -45,6 +45,18 @@ If the node is unreachable, report execution as unconfirmed unless another sourc
 
 The stop path must retain workspace records, persistent storage and data subject to retention. A separate operation must purge data.
 
+## Local implementation
+
+`RequestStop` records `stop_requested` for one workspace ID. It does not change the lifecycle state or request a purge.
+The store rejects retry and start transitions after this write. Reconciliation checks the flag again before it starts compute.
+The intent loop retries stops, including after a restart. An in-flight start can leave compute for the next pass to stop.
+
+The stop reconciler scales the root agent and broker Deployments and their verified ReplicaSets to zero.
+It checks workspace labels and owner references before it deletes their Pods. It reports matching Pods with unverified owners.
+It retains namespaces, claims and run records. It does not record confirmed execution status.
+
+Worker Jobs, worker Pods and general orphan cleanup are outside this slice. No service route calls `RequestStop`.
+
 ## Reconcile left-over Pods
 
 Pestilence must retry incomplete stops and find left-over Pods after a controller restart or a missed event.
