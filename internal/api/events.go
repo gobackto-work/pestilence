@@ -127,7 +127,7 @@ func (s *Server) handleAppendEvent(w http.ResponseWriter, r *http.Request) {
 		ID:          req.EventID,
 		RunID:       req.RunID,
 		WorkspaceID: ws.ID,
-		OwnerID:     ws.OwnerID,
+		OwnerID:     eventPrincipal(ws.TenantID, ws.OwnerID),
 		State:       eventlog.State(req.State),
 		Mode:        eventlog.Mode(req.Mode),
 		OccurredAt:  occurredAt,

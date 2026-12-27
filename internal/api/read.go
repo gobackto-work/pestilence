@@ -45,7 +45,8 @@ type eventsResponse struct {
 // is at-least-once: the subscriber acknowledges, and until it does the events are still
 // there.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	owner := ownerFrom(r.Context())
+	principal := principalFrom(r.Context())
+	owner := eventPrincipal(principal.TenantID, principal.OwnerID)
 
 	sub, err := s.cfg.Events.EnsurePull(r.Context(), owner)
 	if err != nil {
@@ -100,7 +101,8 @@ func (s *Server) handleAckEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	owner := ownerFrom(r.Context())
+	principal := principalFrom(r.Context())
+	owner := eventPrincipal(principal.TenantID, principal.OwnerID)
 	sub, err := s.cfg.Events.EnsurePull(r.Context(), owner)
 	if err != nil {
 		s.log.Error("could not open the pull subscription", "owner", owner, "err", err)
@@ -140,7 +142,8 @@ type runPayload struct {
 // can call it as often as it likes without consuming anything or holding the retention bound
 // at zero.
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
-	runs, err := s.cfg.Events.Runs(r.Context(), ownerFrom(r.Context()), runBatchLimit)
+	principal := principalFrom(r.Context())
+	runs, err := s.cfg.Events.Runs(r.Context(), eventPrincipal(principal.TenantID, principal.OwnerID), runBatchLimit)
 	if err != nil {
 		s.log.Error("could not read the run log", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "could not read runs")

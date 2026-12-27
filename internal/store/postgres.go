@@ -23,7 +23,7 @@ func OpenPostgres(dsn string) (*SQL, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
-	for _, stmt := range []string{createTable, addStopIntent, createIndex} {
+	for _, stmt := range []string{createTable, addStopIntent, addTownTenant, createIndex, createTownIndex, createRevocations} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("apply postgres workspace schema: %w", err)

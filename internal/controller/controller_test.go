@@ -24,6 +24,7 @@ type fakeProvisioner struct {
 	ensured   []tenant.Spec
 	deleted   []tenant.Spec
 	stopped   []tenant.Spec
+	swept     []tenant.Spec
 	waited    []tenant.Spec
 }
 
@@ -38,6 +39,11 @@ func (f *fakeProvisioner) Ensure(_ context.Context, spec tenant.Spec) error {
 func (f *fakeProvisioner) StopCompute(_ context.Context, spec tenant.Spec) error {
 	f.stopped = append(f.stopped, spec)
 	return f.stopErr
+}
+
+func (f *fakeProvisioner) SweepWorkerOrphans(_ context.Context, spec tenant.Spec) error {
+	f.swept = append(f.swept, spec)
+	return nil
 }
 
 func (f *fakeProvisioner) Delete(_ context.Context, spec tenant.Spec) error {

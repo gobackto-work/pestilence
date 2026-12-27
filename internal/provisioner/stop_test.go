@@ -54,7 +54,7 @@ func stopFixture(t *testing.T) (*fake.FakeDynamicClient, tenant.Spec, []*unstruc
 	// Cleanup must not depend on whether these workloads would render today.
 	s.AgentImage, s.BrokerImage = "", ""
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		podsGVR: "PodList", replicaSetsGVR: "ReplicaSetList",
+		podsGVR: "PodList", replicaSetsGVR: "ReplicaSetList", jobsGVR: "JobList",
 	}, objs...)
 	return client, s, pods
 }
@@ -148,7 +148,7 @@ func TestStopComputeLeavesPodsWhenOwnerCannotScale(t *testing.T) {
 	ctx := context.Background()
 	client, s, pods := stopFixture(t)
 	denied := fmt.Errorf("cannot scale ReplicaSet")
-	client.PrependReactor("patch", "replicasets", func(a ktesting.Action) (bool, runtime.Object, error) {
+	client.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, denied
 	})
 	err := New(client, "").StopCompute(ctx, s)

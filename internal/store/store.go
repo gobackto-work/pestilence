@@ -21,6 +21,11 @@ var (
 
 	// ErrConflict means the stored state changed or stop intent blocks the transition.
 	ErrConflict = errors.New("workspace state changed")
+
+	// ErrScopeRevoked means a committed revocation fences workspace creation.
+	ErrScopeRevoked = errors.New("workspace scope revoked")
+	// ErrRevocationConflict means an operation ID is already bound to a different scope.
+	ErrRevocationConflict = errors.New("revocation ID already binds a different scope")
 )
 
 // Store is the durable record of workspaces.
@@ -42,6 +47,10 @@ type Store interface {
 	// RequestStop permanently blocks starts for an existing workspace. It is
 	// idempotent and does not request deletion.
 	RequestStop(ctx context.Context, id string) error
+
+	// Revoke commits the operation, scope fence and matching stop intents together.
+	Revoke(ctx context.Context, revocation Revocation) error
+	GetRevocation(ctx context.Context, id string) (Revocation, []WorkspaceRef, error)
 
 	// Touch records activity, for idle suspension later.
 	Touch(ctx context.Context, id string, at time.Time) error

@@ -26,6 +26,7 @@ import (
 type Provisioner interface {
 	Ensure(ctx context.Context, spec tenant.Spec) error
 	StopCompute(ctx context.Context, spec tenant.Spec) error
+	SweepWorkerOrphans(ctx context.Context, spec tenant.Spec) error
 	Delete(ctx context.Context, spec tenant.Spec) error
 
 	// WaitForDeletion blocks until the workspace's objects are actually gone.
@@ -190,11 +191,13 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 
 	var errs []error
 	for _, w := range all {
-		if w.StopRequested && w.State != workspace.StateDeleting && w.State != workspace.StateDeleted {
+		if w.StopRequested && w.State != workspace.StateDeleted {
 			if err := c.prov.StopCompute(ctx, tenant.Spec{Slug: w.Slug}); err != nil {
 				errs = append(errs, fmt.Errorf("stop compute for %s: %w", w.ID, err))
 			}
-			continue
+			if w.State != workspace.StateDeleting {
+				continue
+			}
 		}
 		switch w.State {
 		case workspace.StateProvisioning:
@@ -261,6 +264,7 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 			errs = append(errs, c.recordDrift(ctx, w, err))
 			continue
 		}
+		errs = append(errs, c.sweepWorkerOrphans(ctx, w, spec))
 		// Clear a previously recorded drift error, but only when there is one: a
 		// write on every sweep for every workspace would be pointless traffic.
 		if w.LastError != "" {
@@ -270,6 +274,15 @@ func (c *Controller) DriftSweep(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Controller) sweepWorkerOrphans(ctx context.Context, w workspace.Workspace, spec tenant.Spec) error {
+	if w.TenantID != "" {
+		if err := c.prov.SweepWorkerOrphans(ctx, spec); err != nil {
+			return fmt.Errorf("sweep worker Pods for %s: %w", w.ID, err)
+		}
+	}
+	return nil
 }
 
 // recordDrift surfaces a failed re-apply without changing state.

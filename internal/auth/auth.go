@@ -1,8 +1,7 @@
 // Package auth verifies the assertions town presents to the control plane.
 //
-// The control plane has no login flow and no session store. town runs the GitHub
-// OAuth flow, and for every API request it mints a short-lived Ed25519 assertion
-// naming the workspace owner. This package checks that assertion and nothing else.
+// Town owns the login flow and session store. It signs short-lived assertions
+// for users and uses a separate service signer for revocation.
 //
 // WHY TOWN AND NOT GITHUB: GitHub is OAuth 2.0, not OpenID Connect, and issues no
 // ID token -- so there was never anything for this side to verify for itself. The
@@ -86,7 +85,17 @@ func (v *Verifier) Verify(assertion string) (string, error) {
 	}
 
 	var claims jwt.RegisteredClaims
-	parsed, err := jwt.ParseWithClaims(assertion, &claims, func(*jwt.Token) (any, error) {
+	if err := v.verifyClaims(assertion, &claims); err != nil {
+		return "", err
+	}
+	if claims.Subject == "" {
+		return "", ErrUnauthorized
+	}
+	return claims.Subject, nil
+}
+
+func (v *Verifier) verifyClaims(assertion string, claims jwt.Claims) error {
+	parsed, err := jwt.ParseWithClaims(assertion, claims, func(*jwt.Token) (any, error) {
 		return v.key, nil
 	},
 		// The important one. Without it the parser will accept whatever algorithm
@@ -102,12 +111,12 @@ func (v *Verifier) Verify(assertion string) (string, error) {
 		jwt.WithLeeway(v.leeway),
 	)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrUnauthorized, err)
+		return fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
-	if !parsed.Valid || claims.Subject == "" {
-		return "", ErrUnauthorized
+	if !parsed.Valid {
+		return ErrUnauthorized
 	}
-	return claims.Subject, nil
+	return nil
 }
 
 // LoadPublicKeyPEM reads the PKIX PEM Ed25519 public key from a path, and returns the

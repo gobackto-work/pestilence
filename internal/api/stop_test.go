@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/gobackto-work/pestilence/internal/auth"
 	"github.com/gobackto-work/pestilence/internal/store"
 	"github.com/gobackto-work/pestilence/internal/workspace"
 )
@@ -39,7 +40,7 @@ func TestStopIntentRejectsRetry(t *testing.T) {
 			srv := &Server{store: s}
 			r := httptest.NewRequest(http.MethodPost, "/api/workspaces/workspace-1/retry", nil)
 			r.SetPathValue("id", "workspace-1")
-			r = r.WithContext(context.WithValue(r.Context(), ownerKey{}, testOwner))
+			r = r.WithContext(context.WithValue(r.Context(), principalKey{}, auth.WorkspacePrincipal{OwnerID: testOwner}))
 			w := httptest.NewRecorder()
 			srv.handleRetry(w, r)
 			if w.Code != http.StatusConflict || s.updates != tc.updates {

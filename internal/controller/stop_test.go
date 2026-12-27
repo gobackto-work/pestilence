@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/gobackto-work/pestilence/internal/store"
 	"github.com/gobackto-work/pestilence/internal/tenant"
@@ -115,5 +116,53 @@ func TestStopArrivesDuringEnsure(t *testing.T) {
 	}
 	if len(p.ensured) != 1 || len(p.stopped) != 1 {
 		t.Fatalf("expected one in-flight start and one stop, got %+v", p.fakeProvisioner)
+	}
+}
+
+func TestScopedRevocationDuringStartStopsQueuedAndInFlightCompute(t *testing.T) {
+	ctx := context.Background()
+	p := &inFlightProvisioner{}
+	c, s := newController(t, p)
+	const tenantID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const ownerID = "11111111-1111-4111-8111-111111111111"
+	for _, row := range []struct{ id, slug, owner string }{
+		{"a", "fuzzy-wombat-x7q3", ownerID},
+		{"b", "gentle-otter-a8b4", ownerID},
+		{"c", "quiet-panda-8a7b", "22222222-2222-4222-8222-222222222222"},
+	} {
+		w := stopTestWorkspace(workspace.StateProvisioning)
+		w.ID, w.Slug, w.TenantID, w.OwnerID = row.id, row.slug, tenantID, row.owner
+		w.Namespace, w.Hostname = tenant.Namespace(w.Slug), w.Slug+".example.com"
+		w.CreatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		w.LastActiveAt = w.CreatedAt
+		if err := s.Create(ctx, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.recordStop = func() {
+		if err := s.Revoke(ctx, store.Revocation{
+			ID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Scope: store.ScopeMembership,
+			TenantID: tenantID, OwnerID: ownerID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.ensured) != 2 || p.ensured[0].Slug != "fuzzy-wombat-x7q3" || p.ensured[1].Slug != "quiet-panda-8a7b" {
+		t.Fatalf("expected only in-flight and unaffected Ensure calls: %+v", p.ensured)
+	}
+	if got := stateOf(t, s, "a").State; got != workspace.StateProvisioning {
+		t.Fatalf("in-flight workspace published %s after stop", got)
+	}
+	if got := stateOf(t, s, "c").State; got != workspace.StateRunning {
+		t.Fatalf("unaffected workspace state = %s", got)
+	}
+	if err := New(s, p, Config{}, 0, nil).ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.stopped) != 2 || p.stopped[0].Slug != "fuzzy-wombat-x7q3" || p.stopped[1].Slug != "gentle-otter-a8b4" || len(p.deleted) != 0 {
+		t.Fatalf("restart did not reconcile the scope without purge: %+v", p.fakeProvisioner)
 	}
 }

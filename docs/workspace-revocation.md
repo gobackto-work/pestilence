@@ -1,81 +1,214 @@
 # Workspace revocation and cleanup
 
-**Status: proposed.** This feature is a prerequisite for tenant revocation in town.
-
-## Current contract
-
-Pestilence corrects drift for `RUNNING` workspaces. Its workspace delete path removes the namespace and its storage.
-That path cannot stop a workspace while it retains data. Kubernetes garbage collection cannot decide whether a workspace may run.
+Pestilence implements revocation for the separate Town account preview. The legacy path does not expose the revocation API.
 
 ## Workspace identity and scope
 
-Each workspace must store a town `tenant_id` and an immutable town user ID as its `owner_id`.
-A town tenant is an account boundary, not the Kubernetes namespace that pestilence creates for each workspace.
-Tenant membership does not grant access to another user's workspace.
+Town assigns stable, opaque identifiers to users and tenants. Use the UUIDs from the Town account store.
+Send lowercase, hyphenated UUID text. The API rejects the all-zero UUID.
 
-| Revocation | Workspaces to stop |
+Pestilence stores the tenant ID and owner ID when it creates a workspace. Neither value changes later.
+A Town tenant is an account boundary. `ws-<slug>` is the Kubernetes namespace for one workspace.
+A tenant membership does not grant access to another user's workspace.
+
+| `scope` | Target fields | Workspaces to stop and fence |
+|---|---|---|
+| `membership` | `tenantId`, `ownerId` | The specified owner in the specified tenant. |
+| `owner` | `ownerId` | The specified owner across all tenants. |
+| `tenant` | `tenantId` | Every owner in the specified tenant. |
+
+Town must use `membership` for membership removal. It must use `owner` for user disable or deletion.
+It must use `tenant` for tenant deletion. `ownerId` is the target user, not the caller.
+
+The fence applies even if no workspace exists. The fence does not expire.
+Town must not assume that it reopens when a user rejoins a tenant or an account becomes active again.
+There is no reopen API. No old workspace resumes automatically.
+
+## User and ingress requests
+
+Send `Authorization: Bearer <user assertion>` on the existing user routes.
+Use Town's regular Ed25519 signer. Use the following claims in the preview:
+
+| Claim | Value |
 |---|---|
-| Membership removal | Workspaces with the specified `tenant_id` and `owner_id`. |
-| User disable or deletion | Workspaces with the specified `owner_id` across all tenants. |
-| Tenant deletion | All workspaces with the specified `tenant_id`. |
+| `alg` (header) | `EdDSA` |
+| `iss` | `town` with the default configuration |
+| `aud` | `pestilence-api` with the default configuration |
+| `sub` | Town UUID of the user |
+| `tenant_id` | Town UUID of the selected tenant |
+| `iat`, `exp` | Required. `exp` must be after `iat` and at most 120 seconds later. |
 
-## Revocation contract
+Pestilence allows 60 seconds of clock skew. Town must check membership in the selected tenant before it signs.
+The workspace create body stays unchanged. Do not send the owner or tenant ID in the body.
+Workspace responses add `tenantId` and `stopRequested`. Stop intent does not change the lifecycle `state`.
+A fenced create returns `409` with code `scope_revoked`. A stopped workspace cannot retry or start.
 
-1. Town must record revocation before it requests the workspace stop.
-2. Town must check current access on new workspace requests, even when the workspace cookie is valid.
-3. The workspace connection handler must close affected active sessions. ForwardAuth does not recheck open connections.
-4. Town must deliver stop requests to pestilence through an authenticated service interface. It must retry failed deliveries.
-5. Pestilence must persist the stop intent before it acknowledges the request or deletes a Pod.
+Workspace list, get and authorise require both IDs to match. Delete and retry also require both IDs.
+The event and run APIs use the same user and tenant pair. Do not reuse a tenant assertion for another tenant.
 
-Town owns the membership, user and tenant `DELETE` operations. These operations revoke access without waiting for resource cleanup.
-The stop interface must authorise each caller and scope. A repeat request must not resume a workspace or delete retained data.
-The [town interface](town-interface.md) must define the endpoint and response before implementation.
+Send `POST /api/authorize` with `{"hostname":"<workspace-hostname>"}` and the user assertion.
+The `200` response contains `user`, `tenantId`, `slug` and `namespace`. `user` is the matching Town owner UUID.
+The route returns `404` for an unmatched, stopped or non-running workspace.
+Town must check current access on every new workspace request, including an edge request with a valid cookie.
+Do not rely on a cached grant, bearer expiry or a Pestilence response to make account denial immediate.
 
-## Stop compute and retain data
+## Revocation service API
 
-1. Reject new starts and cancel queued starts for the revoked scope.
-2. Make provisioning and drift correction honour the stop intent. Reconcile any workload created by an in-flight start.
-3. Stop the workload that owns the Pod before the Pod can be replaced.
-4. Request Pod deletion with `gracePeriodSeconds: 0` and a Pod UID precondition. The UID identifies the specific Pod instance.
-5. Apply the same zero-grace request if the Pod already has a graceful deletion in progress.
+Use the private Pestilence API. Town must send the service assertion only from its revocation delivery path.
+Do not expose the service routes through the browser-facing Town proxy. Do not forward user assertions to these routes.
 
-Use zero grace for revocation, not for routine stops. Do not remove unrelated finalizers to force deletion.
-Keep access revocation and execution status separate. The absence of a Pod object does not prove its process stopped.
-If the node is unreachable, report execution as unconfirmed unless another source confirms the process stopped.
+| Input | Value |
+|---|---|
+| Header | `Authorization: Bearer <service assertion>` |
+| `alg` (header) | `EdDSA` |
+| `iss` | `town` |
+| `aud` | One audience, `pestilence-revocation` |
+| `sub` | `town-revoker` |
+| `iat`, `exp` | Required. `exp` must be after `iat` and at most 120 seconds later. |
+| Clock skew | 60 seconds |
 
-The stop path must retain workspace records, persistent storage and data subject to retention. A separate operation must purge data.
+Use a dedicated Ed25519 key pair. Do not reuse the user or edge signer.
+Keep the private key available only to Town's revocation delivery path.
+Pestilence rejects the user key for revocation, even if a user token has the service claims.
+The service credential can revoke all three scopes. It grants no user API access and no Kubernetes access.
 
-## Local implementation
+### Commit a revocation
 
-`RequestStop` records `stop_requested` for one workspace ID. It does not change the lifecycle state or request a purge.
-The store rejects retry and start transitions after this write. Reconciliation checks the flag again before it starts compute.
-The intent loop retries stops, including after a restart. An in-flight start can leave compute for the next pass to stop.
+Send `POST /api/revocations` with `Content-Type: application/json`. For example:
 
-The stop reconciler scales the root agent and broker Deployments and their verified ReplicaSets to zero.
-It checks workspace labels and owner references before it deletes their Pods. It reports matching Pods with unverified owners.
-It retains namespaces, claims and run records. It does not record confirmed execution status.
+```json
+{
+  "id": "f8ed5173-6549-42a4-9196-f5d53f2d39e4",
+  "scope": "membership",
+  "tenantId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "ownerId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+}
+```
 
-Worker Jobs, worker Pods and general orphan cleanup are outside this slice. No service route calls `RequestStop`.
+Town must allocate a UUID `id` for each distinct operation. Omit any field that the scope does not use.
+Pestilence treats an empty unused target as absent. It rejects unknown fields and non-empty targets outside the scope.
 
-## Reconcile left-over Pods
+| Response | Meaning |
+|---|---|
+| `202 Accepted` | Pestilence committed the operation, creation fence and matching stop intent. |
+| `400 invalid_request` | The body, operation ID or scope is invalid. |
+| `401 unauthorized` | The service assertion is missing or invalid. |
+| `409 revocation_id_conflict` | The operation ID already binds different scope fields. |
+| `503 unavailable` | Pestilence could not confirm the commit. Retry with the same operation ID and scope. |
 
-Pestilence must retry incomplete stops and find left-over Pods after a controller restart or a missed event.
-Use workspace labels, owner references and durable workspace state to identify Pods that pestilence owns.
-Remove terminal Pods in `Succeeded` or `Failed` phase and orphaned Pods when workspace state permits removal.
-Do not delete a Pod if its workspace or owner cannot be verified. Report it for operator review.
-Do not delete namespaces or persistent volume claims as part of this sweep.
+A `202` response sets `Location: /api/revocations/<id>`. Its JSON echoes the operation fields and adds `"status":"accepted"`.
+A retry with the same ID and scope returns the same receipt. An overlapping operation can use a different ID.
+A racing create either commits before the revocation and receives stop intent, or fails the creation fence.
+The receipt confirms durable intent. It does not confirm ingress denial, session closure or process termination.
 
-Use Kubernetes [Job TTL](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/) for completed Jobs and their dependent Pods.
-[Pod garbage collection](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-garbage-collection) can remove terminal Pods, but does not enforce a workspace stop.
-Do not add a dedicated cleaner service for this feature. Pestilence already owns the state that determines which workspaces can run.
+### Read committed intent
+
+Send `GET /api/revocations/<id>` with a service assertion. It returns `200` with the operation fields and:
+
+```json
+{
+  "status": "accepted",
+  "execution": "unconfirmed",
+  "workspaces": [{"id": "01JH5HTS73GG9SYAHGRQ16D64W", "slug": "gentle-otter-a8b4"}]
+}
+```
+
+`workspaces` lists the matching records by ID, including retained tombstones. An empty scope returns an empty array.
+The service returns `400` for an invalid ID, `401` for a bad assertion and `404` for an unknown operation.
+A store failure returns `503`. Errors use the existing `{"error":{"code":"...","message":"..."}}` shape.
+
+## Town delivery and session closure
+
+1. Town must authorise each account change before it creates a revocation operation.
+2. Town must commit the account change and its delivery record in one transaction.
+3. Town must deny affected requests when that transaction commits. It must not wait for `202`.
+4. Town must coordinate closure of affected open sessions. ForwardAuth does not recheck open connections.
+5. Town must retry timeouts, transport errors and server failures with the same ID and scope.
+6. Town must use a fresh service assertion for each retry. It must surface `400`, `401` and `409` for operator action.
+7. Town must mark the delivery complete only after `202`. Completion records delivery, not stopped execution.
+
+Town must wire its current account checks into the handoff and edge-cookie paths.
+The connection handler must close affected connections and prevent reconnect through the current account checks.
+
+## Compute stop and retention
+
+Pestilence checks stop intent before it starts or reapplies a workspace. The store rejects start transitions after stop intent.
+A start already in progress can create resources. The intent loop retries compute stop on later passes and after restart.
+
+1. Scale the verified broker Deployment and ReplicaSets to zero before deleting their Pods.
+2. Remove the verified broker RoleBinding in the workspace namespace. This withdraws the broker's worker permissions.
+3. Scale the verified root agent Deployment and ReplicaSets to zero before deleting their Pods.
+4. Suspend verified scarab worker Jobs before deleting their Pods. Finished Jobs cannot replace Pods and do not need suspension.
+
+Pestilence requests Pod deletion with `gracePeriodSeconds: 0` and a Pod UID precondition.
+It applies the same request to a Pod with a graceful deletion in progress.
+
+A broker request already authorised by Kubernetes can race with the stop. The next pass checks for new Jobs and Pods.
+Pestilence keeps the workspace records, namespace, persistent claims, stored results and run history.
+Revocation does not request a purge. It does not cancel a separate workspace deletion that was already accepted.
+Pestilence does not remove finalisers. Pod object deletion cannot confirm a stopped process, including on an unreachable node.
+
+## Terminal and orphan Pods
+
+Pestilence checks the namespace against the durable workspace slug. It checks labels and the controller chain before deletion.
+Worker checks include the Job name and UID, the Job selector and the worker service account.
+When a Job is missing, the worker Pod must still carry a matching Job owner reference and controller labels.
+Pestilence checks any same-name Job before it treats a worker Pod as orphaned.
+
+The drift sweep removes verified orphaned worker Pods in `Succeeded` or `Failed` with normal grace.
+The stop loop can also remove verified active worker orphans with zero grace.
+Scarab Jobs set [Job TTL](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/) to 300 seconds by default.
+The TTL controller cleans finished Jobs and their dependent Pods. Pestilence does not remove those Jobs during its sweep.
+Pods with unverified owners remain for operator review. The controller reports such Pods in its logs.
+Pestilence does not infer ownership of orphaned root or broker Pods from labels alone.
+
+## Preview deployment and cutover
+
+1. Keep the legacy Town and Pestilence paths live on their existing database and hostnames.
+2. Give the preview its own Pestilence database, Kubernetes deployment and workspace hostname suffix.
+3. Isolate the preview cluster from the legacy cluster. The broker and reporting service names are currently fixed.
+4. Enable `-town-accounts` on the preview. Set `-town-revocation-pubkey` to the mounted service public key path.
+5. Mount the service key as PKIX PEM. Keep it separate from the key mounted at `-assertion-pubkey`.
+6. Restrict the control plane service to Town and its runtime callers. Protect Town's connection with private, encrypted transport.
+7. Start the preview with a new workspace and event database. Do not copy legacy rows, runs, namespaces or claims.
+8. Route preview user traffic and revocation delivery only to the preview API. Do not fall back to the legacy endpoint.
+
+The two flags must be configured together. Pestilence loads both verification keys at startup. Restart it to rotate a key.
+Use a new user signing key for the preview. Use that key for the preview's workspace edge assertions.
+Do not share a user signer, edge grant key or edge cookie key between legacy and preview.
+Pestilence refuses to start if the database holds workspace records from the other identity mode.
+A legacy `github#` owner does not imply a Town user or tenant. No migration or ownership transfer is defined.
+
+### Kubernetes role-based access control
+
+Update the pre-created roles before the preview starts. Preserve their namespace scope and the existing admission constraints.
+The table lists verbs needed for stop and cleanup, not the full provisioning grant.
+
+| Binding scope | Resource | Required verbs |
+|---|---|---|
+| Control plane ClusterRole | core `namespaces` | `get` |
+| `pestilence-tenant` in each workspace | apps `deployments` | `get`, `patch` |
+| `pestilence-tenant` in each workspace | apps `replicasets` | `list`, `patch` |
+| `pestilence-tenant` in each workspace | core `pods` | `list`, `delete` |
+| `pestilence-tenant` in each workspace | batch `jobs` | `get`, `list`, `patch` |
+| `pestilence-tenant` in each workspace | RBAC `rolebindings` | `get`, `delete` |
+| `pestilence-platform` in `scarab` | apps `deployments` | `get`, `patch` |
+| `pestilence-platform` in `scarab` | apps `replicasets` | `list`, `patch` |
+| `pestilence-platform` in `scarab` | core `pods` | `list`, `delete` |
+
+Grant `patch` on the resources themselves, not only on `deployments/scale` or `replicasets/scale`.
+Do not grant cluster-wide Pod or Job access. Town requires no Kubernetes credentials.
 
 ## Acceptance checks
 
 | Scenario | Required result |
 |---|---|
-| Revocation while a start is queued or in progress | Ingress denies access. Pending starts cannot recreate the Pod. Reconciliation stops any workload that an in-flight start created. |
-| Revocation during an active workspace session | Ingress denies new requests. The open session closes. The client cannot reconnect. Pestilence requests zero-grace Pod deletion. |
-| Revocation during graceful Pod deletion | Pestilence reduces the grace period to zero for the same Pod UID. A retry cannot delete a replacement by name. |
-| Controller restarts before cleanup | Reconciliation removes verified terminal and orphaned Pods. It retains workspace data. |
-| Pod disappears while the node is unreachable | Access stays revoked. Execution stays unconfirmed without evidence that it stopped. |
-| Membership, user or tenant revocation | Only workspaces in the specified scope stop. Other workspaces remain accessible to their authorised users. |
+| Revocation while a start is queued or already in progress | Pending starts do not run. The next pass stops resources from a start that raced revocation. |
+| Revocation during an active session | Town denies new requests and closes the session. Pestilence requests zero-grace Pod deletion. |
+| Revocation during graceful Pod deletion | Pestilence requests zero grace for the original Pod UID. It does not retry by name. |
+| Controller restarts before cleanup | Pestilence retries committed stops and cleans verified worker orphans. It retains workspace data. |
+| Pod disappears while the node is unreachable | Access stays revoked and execution remains unconfirmed. |
+| Membership, user or tenant revocation | Matching workspaces stop. Other workspaces remain accessible to their authorised users. |
+
+Local tests check durable intent, controller decisions and Kubernetes API requests. They do not confirm browser disconnect or process exit.
+Test those outcomes with Town, the connection handler and Kubernetes before cutover.

@@ -4,11 +4,11 @@ town is the management UI, its BFF, and **the platform's identity provider**. Th
 the contract between the two: a value both sides must agree on appears here and nowhere
 else, because a value invented on one side is how the two sides drift apart.
 
-**Status: built and live on both sides.** town signs the assertion; pestilence verifies it
-on every `/api` route, and the workspace edge carries the ForwardAuth chain plus the
-bridge's own signed-assertion gate.
+**Status: legacy contract.** Town signs user assertions. Pestilence verifies them on user routes.
+The workspace edge uses ForwardAuth and the bridge's assertion check.
 
-See [workspace revocation and cleanup](workspace-revocation.md) for the proposed stop contract.
+See [workspace revocation and cleanup](workspace-revocation.md) for the separate Town account preview.
+The preview uses Town UUIDs and a dedicated revocation credential. This document describes the legacy path.
 
 ---
 

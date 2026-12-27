@@ -23,9 +23,9 @@ var (
 	podsGVR        = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
 )
 
-// StopCompute reconciles the stopped root agent and broker. It retains their
-// controllers for ownership checks and does not touch storage or the workspace
-// boundary. Kubernetes object deletion does not confirm process termination.
+// StopCompute quiesces the broker, root agent and worker Jobs. It retains the
+// controllers for ownership checks and does not touch storage. Kubernetes object
+// deletion does not confirm process termination.
 func (r *Reconciler) StopCompute(ctx context.Context, spec tenant.Spec) error {
 	if err := tenant.ValidateSlug(spec.Slug); err != nil {
 		return err
@@ -44,7 +44,11 @@ func (r *Reconciler) StopCompute(ctx context.Context, spec tenant.Spec) error {
 	if !managedWorkspace(ns, s.Slug) {
 		return errors.Join(brokerErr, fmt.Errorf("cannot verify workspace namespace %s", s.Namespace()))
 	}
-	return errors.Join(brokerErr, r.stopDeployment(ctx, s.Namespace(), tenant.NameRootDeployment, s.Slug, tenant.ComponentRoot))
+	return errors.Join(brokerErr,
+		r.removeBrokerGrant(ctx, s),
+		r.stopDeployment(ctx, s.Namespace(), tenant.NameRootDeployment, s.Slug, tenant.ComponentRoot),
+		r.reconcileWorkers(ctx, s, true),
+	)
 }
 
 func (r *Reconciler) stopDeployment(ctx context.Context, ns, name, slug, component string) error {
@@ -66,16 +70,20 @@ func (r *Reconciler) stopDeployment(ctx context.Context, ns, name, slug, compone
 		tenant.LabelWorkspace: slug,
 		tenant.LabelComponent: component,
 	}.String()}
-	sets := r.dyn.Resource(replicaSetsGVR).Namespace(ns)
+	stopped, setsErr := stopReplicaSets(ctx, r.dyn.Resource(replicaSetsGVR).Namespace(ns), ns, slug, selector, d)
+	return errors.Join(setsErr, stopDeploymentPods(ctx, r.dyn.Resource(podsGVR).Namespace(ns), ns, slug, selector, stopped))
+}
+
+func stopReplicaSets(ctx context.Context, sets dynamic.ResourceInterface, ns, slug string, selector metav1.ListOptions, d *unstructured.Unstructured) (map[types.UID]string, error) {
 	rs, err := sets.List(ctx, selector)
 	if err != nil {
-		return fmt.Errorf("list ReplicaSets in %s: %w", ns, err)
+		return nil, fmt.Errorf("list ReplicaSets in %s: %w", ns, err)
 	}
 	var errs []error
 	stopped := make(map[types.UID]string)
 	for i := range rs.Items {
 		set := &rs.Items[i]
-		if d == nil || !managedWorkspace(set, slug) || set.GetUID() == "" || !controlledBy(set, "Deployment", d.GetName(), d.GetUID()) {
+		if d == nil || !managedWorkspace(set, slug) || set.GetUID() == "" || !controlledBy(set, "apps/v1", "Deployment", d.GetName(), d.GetUID()) {
 			errs = append(errs, fmt.Errorf("cannot verify ReplicaSet %s/%s", ns, set.GetName()))
 			continue
 		}
@@ -88,29 +96,26 @@ func (r *Reconciler) stopDeployment(ctx context.Context, ns, name, slug, compone
 		stopped[set.GetUID()] = set.GetName()
 	}
 
-	pods := r.dyn.Resource(podsGVR).Namespace(ns)
+	return stopped, errors.Join(errs...)
+}
+
+func stopDeploymentPods(ctx context.Context, pods dynamic.ResourceInterface, ns, slug string, selector metav1.ListOptions, stopped map[types.UID]string) error {
 	list, err := pods.List(ctx, selector)
 	if err != nil {
-		return errors.Join(errors.Join(errs...), fmt.Errorf("list Pods in %s: %w", ns, err))
+		return fmt.Errorf("list Pods in %s: %w", ns, err)
 	}
+	var errs []error
 	for i := range list.Items {
 		p := &list.Items[i]
 		owner := metav1.GetControllerOfNoCopy(p)
 		uid := p.GetUID()
 		if !managedWorkspace(p, slug) || uid == "" || owner == nil || stopped[owner.UID] == "" ||
-			!controlledBy(p, "ReplicaSet", stopped[owner.UID], owner.UID) {
+			!controlledBy(p, "apps/v1", "ReplicaSet", stopped[owner.UID], owner.UID) {
 			errs = append(errs, fmt.Errorf("cannot verify stopped owner of Pod %s/%s", ns, p.GetName()))
 			continue
 		}
-		// Also send this request for a Pod with a deletion timestamp. It may
-		// still have grace remaining, and the UID prevents a delete by name alone.
-		zero := int64(0)
-		err := pods.Delete(ctx, p.GetName(), metav1.DeleteOptions{
-			GracePeriodSeconds: &zero,
-			Preconditions:      &metav1.Preconditions{UID: &uid},
-		})
-		if err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("stop Pod %s/%s: %w", ns, p.GetName(), err))
+		if err := deletePod(ctx, pods, p, true); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -121,9 +126,23 @@ func managedWorkspace(o metav1.Object, slug string) bool {
 	return l[tenant.LabelWorkspace] == slug && l[tenant.LabelManagedBy] == tenant.ManagedByValue
 }
 
-func controlledBy(o metav1.Object, kind, name string, uid types.UID) bool {
+func controlledBy(o metav1.Object, version, kind, name string, uid types.UID) bool {
 	ref := metav1.GetControllerOfNoCopy(o)
-	return ref != nil && ref.APIVersion == "apps/v1" && ref.Kind == kind && ref.Name == name && ref.UID == uid
+	return ref != nil && ref.APIVersion == version && ref.Kind == kind && ref.Name == name && ref.UID == uid
+}
+
+func deletePod(ctx context.Context, pods dynamic.ResourceInterface, p *unstructured.Unstructured, stop bool) error {
+	uid := p.GetUID()
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	if stop {
+		// Shorten an existing graceful deletion as well as starting a new one.
+		zero := int64(0)
+		opts.GracePeriodSeconds = &zero
+	}
+	if err := pods.Delete(ctx, p.GetName(), opts); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete Pod %s/%s: %w", p.GetNamespace(), p.GetName(), err)
+	}
+	return nil
 }
 
 func scaleToZero(ctx context.Context, ri dynamic.ResourceInterface, o *unstructured.Unstructured) error {
